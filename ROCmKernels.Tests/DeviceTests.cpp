@@ -11,13 +11,13 @@
 #include <numeric>
 #include <vector>
 
-TEST_CASE("The HIP runtime sees the gfx1031 target device", "[device]") {
+TEST_CASE("The HIP runtime sees the build's target device", "[device]") {
     const int deviceCount = ROCmKernels::GetDeviceCount();
     REQUIRE(deviceCount > 0);
 
     const ROCmKernels::DeviceInfo info = ROCmKernels::QueryDevice(0);
-    INFO("Device: " << info.name << " (" << info.gcnArchName << ")");
-    REQUIRE(info.gcnArchName.rfind("gfx1031", 0) == 0);
+    INFO("Device: " << info.name << " (" << info.gcnArchName << "), built for " << ROCMKERNELS_GPU_TARGET_NAME);
+    REQUIRE(info.gcnArchName.rfind(ROCMKERNELS_GPU_TARGET_NAME, 0) == 0);
     REQUIRE(info.computeUnitCount > 0);
     REQUIRE(info.totalGlobalMemory > 0);
     REQUIRE(info.warpSize > 0);

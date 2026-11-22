@@ -199,3 +199,47 @@ TEST_CASE("Muon leaves dead matrices untouched", "[muon][optimizer]") {
     ROCmKernels::Tests::CheckClose(initialBuffer, actualBuffer, 0.0);
 }
 
+
+TEST_CASE("Muon split gram mirrors the lower tiles when adding", "[muon][optimizer]") {
+    // d=384 has nine 128-wide tiles, so the lower triangle is non-empty. The
+    // split kernel writes only upper tiles; the reducer has to mirror them
+    // instead of reading the unwritten lower partials.
+    constexpr int m = 384;
+    constexpr int n = 384;
+    constexpr int splits = 4;
+    constexpr float alpha = 1.0f;
+    constexpr float beta = 0.5f;
+    constexpr float diag = 0.01f;
+
+    const auto y = ROCmKernels::Tests::RandomValues<float>(static_cast<std::size_t>(m) * n, 7001, -1.0f, 1.0f);
+    // Deliberately not symmetric: the lower half of the addend must survive.
+    const auto gin = ROCmKernels::Tests::RandomValues<float>(static_cast<std::size_t>(n) * n, 7002, -1.0f, 1.0f);
+
+    const std::vector<float> expected = ReferenceGram(y, gin, m, n, alpha, beta, diag);
+
+    ROCmKernels::DeviceBuffer<float> deviceY(y.size());
+    ROCmKernels::DeviceBuffer<float> deviceGin(gin.size());
+    ROCmKernels::DeviceBuffer<float> deviceOut(static_cast<std::size_t>(n) * n);
+    const int side = n / 128;
+    ROCmKernels::DeviceBuffer<float> partials(static_cast<std::size_t>(splits) * side * side * 128 * 128);
+    std::vector<float> poison(partials.Count(), std::nanf(""));
+    partials.CopyFromHost(poison.data(), poison.size());
+
+    deviceY.CopyFromHost(y.data(), y.size());
+    deviceGin.CopyFromHost(gin.data(), gin.size());
+
+    ROCmKernels::Kernels::MuonGramSplit(deviceY.Data(), deviceGin.Data(), deviceOut.Data(), partials.Data(), nullptr, 1, m, n, alpha, beta,
+            diag, false, splits);
+    ROCMKERNELS_HIP_CHECK(hipDeviceSynchronize());
+
+    std::vector<float> actual(static_cast<std::size_t>(n) * n);
+    deviceOut.CopyToHost(actual.data(), actual.size());
+
+    std::size_t nonFinite = 0;
+    for (const float value : actual) {
+        if (!std::isfinite(value)) ++nonFinite;
+    }
+    INFO(nonFinite << " non-finite outputs");
+    REQUIRE(nonFinite == 0);
+    ROCmKernels::Tests::CheckClose(expected, actual, 5e-2);
+}

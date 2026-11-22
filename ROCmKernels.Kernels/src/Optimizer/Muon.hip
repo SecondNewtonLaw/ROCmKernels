@@ -308,7 +308,15 @@ static __global__ void gram_reduce_kernel(const float* partials, const float* gi
         if (add) value += beta * add[index];
         if (row == column) value += diag;
         out[index] = value;
-        if (mirror && row != column) out[static_cast<int64_t>(column) * n + row] = value;
+        if (mirror && row != column) {
+            // The lower half of the Gram is the mirrored upper sum, but the
+            // addend is read at its own index: a non-symmetric gin must keep
+            // its lower half instead of being overwritten by the upper one.
+            const int64_t mirrored = static_cast<int64_t>(column) * n + row;
+            float lower = scale * sum;
+            if (add) lower += beta * add[mirrored];
+            out[mirrored] = lower;
+        }
     }
 }
 
@@ -329,15 +337,21 @@ static __global__ void make_b_kernel(const float* a, const float* a2, float* b, 
 
 extern "C" ROCMKERNELS_EXPORT int muon_fp32_gram_split(const float* y, const float* gin, float* g, float* partials, const float* sumsq, int count,
                                            int m, int n, float alpha, float beta, float diag, int mode, int splits, hipStream_t stream) {
-    if (count < 1 || n % TILE || (m % KSTEP) || splits < 1) return hipErrorInvalidValue;
+    // Each split has to cover a whole number of KSTEP rows, otherwise the last
+    // step of a split reads past its range and double-counts the next split's
+    // rows (and, on the final split, past the end of y).
+    if (splits < 1 || count < 1 || n % TILE || (m % (KSTEP * splits))) return hipErrorInvalidValue;
     if (splits == 1) return muon_fp32_gram(y, gin, g, sumsq, count, m, n, alpha, beta, diag, mode, stream);
     const int side = n / TILE;
     hipLaunchKernelGGL(gram_split_kernel, dim3(side, side, count * splits), dim3(256), 0, stream, y, partials, m, n, splits);
     hipError_t status = hipGetLastError();
     if (status != hipSuccess) return status;
     const int blocks = static_cast<int>((static_cast<int64_t>(n) * n + 255) / 256 < 64 ? (static_cast<int64_t>(n) * n + 255) / 256 : 64);
+    // The split kernel writes upper tiles only, so the reducer always mirrors
+    // them. Reading the lower partials instead would return whatever the
+    // caller's buffer held, which is how d=384 produced NaNs.
     hipLaunchKernelGGL(gram_reduce_kernel, dim3(blocks, count), dim3(256), 0, stream, partials, gin, g, sumsq, n, splits, alpha, beta, diag,
-                       mode, gin == nullptr);
+                       mode, 1);
     return hipGetLastError();
 }
 

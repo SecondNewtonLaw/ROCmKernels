@@ -1,5 +1,5 @@
 //
-// RDNA2 (gfx1031) instruction microbenchmarks. Each case runs a dependent chain
+// RDNA2/RDNA4 instruction microbenchmarks. Each case runs a dependent chain
 // (latency) or independent chains (throughput) from one work-group and reports
 // cycles per instruction from s_memtime. Throughput cases issue 32 instructions
 // per iteration so the loop overhead is amortized.
@@ -130,12 +130,22 @@ namespace {
             for (int i = 0; i < 8; ++i) s.a[i] = lane + i;
             s.b = 0x01010101u;
         }
+#if defined(ROCMKERNELS_ARCH_RDNA4)
+        // RDNA4 dropped v_dot4c and keeps the four-operand v_dot4 form.
+        __device__ static void Dependent(State &s, float *) {
+            asm volatile("v_dot4_i32_iu8 %0, %0, %1, %0" : "+v"(s.a[0]) : "v"(s.b));
+        }
+        __device__ static void Wide(State &s, float *, const int i) {
+            asm volatile("v_dot4_i32_iu8 %0, %0, %1, %0" : "+v"(s.a[i]) : "v"(s.b));
+        }
+#else
         __device__ static void Dependent(State &s, float *) {
             asm volatile("v_dot4c_i32_i8 %0, %1, %1" : "+v"(s.a[0]) : "v"(s.b));
         }
         __device__ static void Wide(State &s, float *, const int i) {
             asm volatile("v_dot4c_i32_i8 %0, %1, %1" : "+v"(s.a[i]) : "v"(s.b));
         }
+#endif
         __device__ static float Sink(const State &s) { return static_cast<float>(s.a[0]); }
     };
 
@@ -811,7 +821,7 @@ namespace {
 } // namespace
 
 int main() {
-    std::printf("RDNA2 instruction microbenchmark (gfx1031)\n");
+    std::printf("Instruction microbenchmark (%s)\n", ROCMKERNELS_GPU_TARGET_NAME);
     std::printf("one wave, s_memtime cycles; latency = dependent chain, throughput = 32 independent ops\n\n");
 
     std::printf("-- VALU and MUFU --\n");
@@ -890,7 +900,7 @@ int main() {
     ReportKernel("8 LDS + 16 FMA", mixed_kernel, 24);
     ReportKernel("32 FMA + 32 SALU", salu_valu_mix, 32);
 
-    std::printf("\n-- fp8 (E4M3, no native ALU on gfx1031) --\n");
+    std::printf("\n-- fp8 (E4M3, generic decode) --\n");
     ReportKernel("fp8 unpack + dot2 (2 MACs)", fp8_dot2_throughput, 32);
     ReportKernel("fp8 -> fp16 convert (2 values)", fp8_convert_throughput, 32);
 

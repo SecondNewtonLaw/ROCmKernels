@@ -1,9 +1,14 @@
 ---
 name: profile-kernel
-description: Review a gfx1031 HIP kernel's performance and decide what to change, from wall-time baseline through ISA inspection to RGP instruction traces captured via the OpenCL runtime. Use when a kernel is slower than torch or a previous build, before optimizing one, or when per-instruction timing or stall attribution is needed.
+description: Review a HIP kernel's performance on gfx1031 (RDNA2) or gfx1200 (RDNA4) and decide what to change, from wall-time baseline through ISA inspection to RGP instruction traces captured via the OpenCL runtime. Use when a kernel is slower than torch or a previous build, before optimizing one, or when per-instruction timing or stall attribution is needed.
 ---
 
 # Profile Kernel
+
+The workflow is the same on gfx1031 and gfx1200. Select the installation first: `ROCM_PATH` (or the
+HIP SDK on `PATH`) decides the compiler and runtime, and `ROCMKERNELS_GPU_TARGET` is detected from
+the installed card unless it is passed explicitly. `scripts/ExtractHsaco.ps1` and
+`scripts/Disassemble.ps1` take `-Architecture`; pass the same target the build used.
 
 ## Tuning loop
 
@@ -25,16 +30,17 @@ Work out the ceiling, so you know how far there is to go and which wall you are 
   once plus the output write. Intensity = FLOP / byte.
 - **Ceilings on this card:**
 
-  | resource | ceiling |
-  | --- | --- |
-  | fp16 `v_dot2` compute | 36 CU x 64 lanes x 4 flop x ~2.6 GHz, about 24 TFLOP/s |
-  | fp32 FMA compute | about 12 TFLOP/s |
-  | DRAM bandwidth | 320 GB/s |
-  | CUs | 36 (the runtime reports 18, the WGP count) |
+  | resource | gfx1031 (RX 6700) | gfx1200 (RX 9060 XT) |
+  | --- | --- | --- |
+  | fp16 `v_dot2` | 36 CU x 64 lanes x 4 flop x ~2.6 GHz, about 24 TFLOP/s | still available, but WMMA is the matrix path |
+  | fp16 WMMA | none | 8192 ops / 16 cycles per CU at ~2.7 GHz, about 44 TFLOP/s |
+  | fp32 FMA compute | about 12 TFLOP/s | about 11 TFLOP/s |
+  | DRAM bandwidth | 320 GB/s | 320 GB/s (~300 measured at 512 MiB) |
+  | CUs | 36 (the runtime reports 18, the WGP count) | 32 (the runtime reports 16) |
 
 - **Bound:** time at the bandwidth ceiling vs time at the compute ceiling. The larger is the wall.
-- **Grid:** blocks vs 36 CUs. Under about 2 blocks per CU, the grid is the wall. No inner-loop work
-  fixes that: change the tile, or split K. Example: `down` at M=2048 runs 32 blocks of 64x128 on
+- **Grid:** blocks vs the CU count. Under about 2 blocks per CU, the grid is the wall. No inner-loop
+  work fixes that: change the tile, or split K. Example: `down` at M=2048 runs 32 blocks of 64x128 on
   36 CUs, so 4 CUs idle and each block runs alone.
 - **Target:** torch's time on the same shapes, then 50 to 60% of the ceiling. Write both down.
 

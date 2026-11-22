@@ -1,6 +1,6 @@
 ---
 name: write-isa
-description: Write and tune gfx1031 (RDNA2) kernel code at the instruction level. Use when a kernel is issue-, LDS-, or latency-bound and C++ or HIP intrinsics cannot express the instruction you need, or when comparing hand-written VALU/VMEM/LDS sequences against the compiler's schedule. Covers disassembly, the gfx1031 execution model, inline GCN assembly, hazard rules, measured instruction costs and the verification loop.
+description: Write and tune gfx1031 (RDNA2) and gfx1200 (RDNA4) kernel code at the instruction level. Use when a kernel is issue-, LDS-, or latency-bound and C++ or HIP intrinsics cannot express the instruction you need, or when comparing hand-written VALU/VMEM/LDS sequences against the compiler's schedule. Covers disassembly, the gfx1031 execution model, RDNA4 WMMA, inline GCN assembly, hazard rules, measured instruction costs and the verification loop.
 ---
 
 # Write ISA
@@ -16,6 +16,42 @@ Full references:
   costs, gfx1031 specifics.
 - `references/opcodes.md` - all 1153 RDNA2 instructions from AMD's machine-readable spec, grouped by
   functional unit, with encodings, opcodes and operands.
+
+## RDNA4 (gfx12) differences
+
+The RX 9060 XT is gfx1200. The execution model carries over, but the matrix path, several mnemonics
+and the barrier cost do not:
+
+- **WMMA replaces dot2 for fp16 GEMM.** `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(v8half a,
+  v8half b, v8float c)` computes a 16x16x16 tile per wave32. RDNA4 fragments are 8 halves (four
+  VGPRs) per lane, not the 16 halves of RDNA3, and the 32 lanes split K: A's row is `lane % 16`,
+  its k is `8 * (lane / 16) + e`; the accumulator element is `row = 8 * (lane / 16) + g`,
+  `column = lane % 16`. Builtin names carry the `_gfx12` suffix and only exist for gfx12, so guard
+  them with `#if defined(ROCMKERNELS_ARCH_RDNA4)` from the project's `Arch.hpp`.
+- **FP8 WMMA exists.** `__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12` takes two packed
+  `v2int` operands; INT8/INT4 forms accumulate in `v8int`. The throughput table in AMD's RDNA4
+  builtin reference lists 8192 ops per 16 cycles for f16/bf16 and 8 cycles for fp8/iu8.
+- **bf16, int8 and fp8 reuse the fp16 tile.** bf16 takes `v8short` fragments, and int8/fp8 take
+  `v2int` (eight bytes per lane instead of sixteen); the lane-to-row/column map is unchanged. The
+  project keeps the 16-byte staging in `LinearWmma.hip` and the one-byte staging in
+  `Generic/Quantized/WmmaByteTile.h`, with the same 64x64 tile and `TileBarrier`.
+- **Int4 is packed two per byte, low nibble first.** The K=32 `v_wmma_i32_16x16x32_iu4` form takes
+  `v2int` operands, i.e. sixteen nibbles per lane, with lane group 0 covering K 0-15 and group 1
+  covering K 16-31; the K=16 form is half the work per instruction and no faster than int8. Stage
+  whole bytes, never nibbles: two threads writing the two halves of one byte race.
+- **`__syncthreads()` is expensive here.** It emits `s_barrier_signal`/`s_barrier_wait` plus
+  `global_inv`, which invalidates the non-coherent caches at every tile. A hot K loop wants
+  `s_wait_dscnt 0` (wait for the LDS stores) followed by the bare `__builtin_amdgcn_s_barrier()`.
+  The fp16 WMMA GEMM gained a factor of two on deep-K shapes from that alone.
+- **LDS became `ds_load_*`.** The assembler still accepts `ds_read_b32/b64/b128` as aliases, but
+  disassembly prints `ds_load`. Store completion is tracked by `s_wait_dscnt`.
+- **`v_dot4c_i32_i8` is gone.** Use `v_dot4_i32_iu8 dst, a, b, acc` (or `v_dot8_i32_iu4`). Dot2 is
+  still present and still the right instruction when there is no matrix tile to fill.
+- **`global_load_tr_b128_v8f16` transposes while it loads**: 8 rows by 32 columns per call, two
+  calls per 16x16 tile. It turns a K-major B tile into WMMA-ready fragments without the scalar
+  transpose loop.
+- **Counts.** 32 CUs (HIP reports 16 compute units), 64 KB shared memory per block and 128 KB per
+  CU, 32 MB Infinity Cache and about 300 GB/s at 512 MiB on the 16 GB card.
 
 ## Workflow
 
@@ -183,7 +219,8 @@ The headline numbers that change decisions:
 
 ## Files
 
-- `scripts/Disassemble.ps1` compiles one translation unit to gfx1031 assembly.
+- `scripts/Disassemble.ps1` compiles one translation unit to assembly for the configured target
+  (`-Architecture` defaults to gfx1031).
 - `scripts/InstructionMix.ps1` counts instruction classes per kernel.
 - `tools/IsaBench/IsaBench.hip` measures instruction latency and throughput.
 - `references/rdna2-isa.md` is the architecture and measured-cost reference.

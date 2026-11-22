@@ -80,6 +80,7 @@ set(ROCMKERNELS_KERNEL_SOURCES
         ROCmKernels.Kernels/src/Loss/CrossEntropy.hip
         ROCmKernels.Kernels/src/Norm/AddNorm.hip
         ROCmKernels.Kernels/src/Optimizer/Muon.hip
+        ROCmKernels.Kernels/src/Optimizer/MuonHalf.hip
         ROCmKernels.Kernels/src/Positional/Rotary.hip
 )
 
@@ -150,6 +151,8 @@ if (ROCMKERNELS_EMIT_ASSEMBLY)
                         "--rocm-device-lib-path=${ROCM_BITCODE_DIR}"
                         "--offload-arch=${ROCMKERNELS_GPU_TARGET}"
                         -S --cuda-device-only -O3 -std=c++23 -ffp-contract=off -D__HIP_PLATFORM_AMD__
+                        "-D${ROCMKERNELS_ARCH_DEFINITIONS}"
+                        "-D_HAS_CXX23=0"
                         "-I${CMAKE_CURRENT_SOURCE_DIR}/ROCmKernels.Kernels/include"
                         "-I${CMAKE_CURRENT_SOURCE_DIR}/ROCmKernels.Common/include"
                         "-isystem" "${ROCM_HIP_INCLUDE_DIR}"

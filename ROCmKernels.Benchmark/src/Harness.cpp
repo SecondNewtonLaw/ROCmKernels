@@ -10,8 +10,10 @@
 #include <ROCmKernels/Kernels/Elementwise/Copy.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -137,18 +139,47 @@ namespace {
         std::vector<double> samples;
         samples.reserve(options.samples);
 
+        // Around and below 20 us the HIP event timer loses launches: a batch of
+        // hundreds of 14 us calls can report a couple of microseconds for the
+        // whole batch, which shows up as an absurd bandwidth. Time those cases
+        // with a wall clock around a synchronised batch instead.
+        const bool useWallClock = singleRunMilliseconds < 0.05;
+
         for (std::size_t sample = 0; sample < options.samples; ++sample) {
-            if (flushBuffer.Count() > 0) {
-                ROCMKERNELS_HIP_CHECK(hipMemsetAsync(flushBuffer.Data(), 0, flushBuffer.ByteSize(), stream));
-            }
+            double milliseconds = 0.0;
+            if (useWallClock) {
+                if (flushBuffer.Count() > 0) {
+                    ROCMKERNELS_HIP_CHECK(hipMemsetAsync(flushBuffer.Data(), 0, flushBuffer.ByteSize(), stream));
+                }
+                const auto start = std::chrono::steady_clock::now();
+                for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
+                    benchmarkCase.run(stream);
+                }
+                ROCMKERNELS_HIP_CHECK(hipDeviceSynchronize());
+                const auto stop = std::chrono::steady_clock::now();
+                milliseconds = std::chrono::duration<double, std::milli>(stop - start).count() / static_cast<double>(iterations);
+            } else {
+                // A zero can come back from the Windows event timer now and
+                // then. Retry rather than record it.
+                for (int attempt = 0; attempt < 3 && milliseconds <= 0.0; ++attempt) {
+                    if (flushBuffer.Count() > 0) {
+                        ROCMKERNELS_HIP_CHECK(hipMemsetAsync(flushBuffer.Data(), 0, flushBuffer.ByteSize(), stream));
+                    }
 
-            events.Start(stream);
-            for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
-                benchmarkCase.run(stream);
-            }
-            events.Stop(stream);
+                    events.Start(stream);
+                    for (std::size_t iteration = 0; iteration < iterations; ++iteration) {
+                        benchmarkCase.run(stream);
+                    }
+                    events.Stop(stream);
 
-            samples.push_back(events.ElapsedMilliseconds() / static_cast<double>(iterations));
+                    milliseconds = events.ElapsedMilliseconds() / static_cast<double>(iterations);
+                }
+            }
+            if (milliseconds > 0.0) samples.push_back(milliseconds);
+        }
+
+        if (samples.empty()) {
+            throw std::runtime_error("the GPU timer returned zero for '" + benchmarkCase.name + "'");
         }
 
         Measurement measurement{};
@@ -234,10 +265,23 @@ namespace {
         std::cout << "\n";
     }
 
-    void WriteCsvRow(std::ofstream &csv, const ROCmKernels::Benchmark::Case &benchmarkCase, const Measurement &measurement) {
+    std::string RunIdentifier() {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+#ifdef _WIN32
+        localtime_s(&local, &now);
+#else
+        localtime_r(&now, &local);
+#endif
+        char buffer[32] = {};
+        std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", &local);
+        return buffer;
+    }
+
+    void WriteCsvRow(std::ofstream &csv, const std::string &runIdentifier, const ROCmKernels::Benchmark::Case &benchmarkCase, const Measurement &measurement) {
         const std::uint64_t touchedBytes = benchmarkCase.bytesTouched != 0 ? benchmarkCase.bytesTouched : benchmarkCase.bytesMoved;
 
-        csv << benchmarkCase.name << ',' << touchedBytes << ',' << benchmarkCase.bytesMoved << ',' << benchmarkCase.operations << ','
+        csv << runIdentifier << ',' << benchmarkCase.name << ',' << touchedBytes << ',' << benchmarkCase.bytesMoved << ',' << benchmarkCase.operations << ','
             << measurement.iterations << ',' << measurement.statistics.median << ',' << measurement.statistics.minimum << ','
             << measurement.statistics.mean << ',' << measurement.statistics.standardDeviation << ',' << measurement.statistics.p95 << ','
             << measurement.gigabytesPerSecond << ',' << measurement.gigaflops << '\n';
@@ -281,14 +325,18 @@ namespace ROCmKernels::Benchmark {
             flushBuffer.Resize(kFlushBufferBytes);
         }
 
+        const std::string runIdentifier = RunIdentifier();
         std::ofstream csv;
         if (!options.csvPath.empty()) {
             csv.open(options.csvPath, std::ios::app);
             if (!csv) {
                 throw std::runtime_error("could not open " + options.csvPath);
             }
+            // In append mode MSVC reports tellp() as 0 until something is
+            // written, which duplicated the header on every invocation.
+            csv.seekp(0, std::ios::end);
             if (csv.tellp() == std::streampos(0)) {
-                csv << "name,unique_bytes,bytes,operations,iterations,median_ms,min_ms,mean_ms,stddev_ms,p95_ms,gb_per_s,gflop_per_s\n";
+                csv << "run_id,name,unique_bytes,bytes,operations,iterations,median_ms,min_ms,mean_ms,stddev_ms,p95_ms,gb_per_s,gflop_per_s\n";
             }
         }
 
@@ -301,7 +349,7 @@ namespace ROCmKernels::Benchmark {
             const Measurement measurement = MeasureCase(benchmarkCase, options, flushBuffer);
             PrintMeasurement(benchmarkCase, measurement, nameWidth);
             if (csv.is_open()) {
-                WriteCsvRow(csv, benchmarkCase, measurement);
+                WriteCsvRow(csv, runIdentifier, benchmarkCase, measurement);
             }
             ranAnyCase = true;
         }
